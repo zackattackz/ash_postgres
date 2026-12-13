@@ -1376,6 +1376,531 @@ defmodule AshPostgres.TemporalTest do
     end
   end
 
+  describe "update_many" do
+    setup do
+      # id=1 already has bronze [Jan, Feb) and gold [Feb, Apr).
+      # Add id=2 with a closed historical version, a current version, and a future version,
+      # plus id=3 with only a closed historical version (nothing valid at @mar1).
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, seats, activated_at, valid_at) VALUES
+        (2, 'starter', 10, 2, '2026-02-15', tstzrange('2026-01-01','2026-02-01','[)')),
+        (2, 'silver',  10, 6, '2026-02-15', tstzrange('2026-02-01','2026-04-01','[)')),
+        (2, 'future',  10, 8, '2026-02-15', tstzrange('2026-05-01','2026-06-01','[)')),
+        (3, 'expired', 10, 4, '2026-02-15', tstzrange('2026-01-01','2026-02-01','[)'))
+      """)
+
+      :ok
+    end
+
+    defp count_dml_queries(fun) do
+      ref = make_ref()
+      parent = self()
+
+      :telemetry.attach(
+        ref,
+        [:ash_postgres, :temporal_test_repo, :query],
+        fn _event, _measurements, %{query: sql}, _config ->
+          if sql =~ "UPDATE " do
+            send(parent, {ref, sql})
+          end
+        end,
+        nil
+      )
+
+      try do
+        result = fun.()
+        {result, drain_queries(ref, [])}
+      after
+        :telemetry.detach(ref)
+      end
+    end
+
+    defp drain_queries(ref, acc) do
+      receive do
+        {^ref, sql} -> drain_queries(ref, [sql | acc])
+      after
+        0 -> Enum.reverse(acc)
+      end
+    end
+
+    test "splits each matched record's version at as_of in one statement, leaving history and future versions alone" do
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      pinned_recorded_at = DateTime.utc_now()
+
+      {%Ash.BulkResult{status: :success, records: records}, queries} =
+        count_dml_queries(fn ->
+          Ash.update_many(
+            [{sub1, %{tier: "platinum"}}, {sub2, %{tier: "enterprise"}}],
+            Subscription,
+            :change_tier,
+            context: %{private: %{as_of: @mar1, temporal_recorded_at: pinned_recorded_at}},
+            return_records?: true,
+            return_errors?: true
+          )
+        end)
+
+      # Both records updated in a single SQL statement.
+      assert length(queries) == 1
+
+      # One record returned per matched input (not per stored version), tagged :upsert_action :update.
+      assert length(records) == 2
+      assert Enum.all?(records, &(Ash.Resource.get_metadata(&1, :upsert_action) == :update))
+
+      by_id = Map.new(records, &{&1.id, &1})
+      assert by_id[1].tier == "platinum"
+      assert %Ash.Range{lower: @mar1, upper: ~U[2026-04-01 00:00:00.000000Z]} = by_id[1].valid_at
+      assert by_id[2].tier == "enterprise"
+      assert %Ash.Range{lower: @mar1, upper: ~U[2026-04-01 00:00:00.000000Z]} = by_id[2].valid_at
+
+      # Closed historical versions untouched; version valid at @mar1 split.
+      assert [
+               ["bronze", ~U[2026-01-01 00:00:00.000000Z], ~U[2026-02-01 00:00:00.000000Z]],
+               ["gold", ~U[2026-02-01 00:00:00.000000Z], @mar1],
+               ["platinum", @mar1, ~U[2026-04-01 00:00:00.000000Z]]
+             ] = subscription_timeline(1)
+
+      # Historical AND future versions of id=2 untouched.
+      assert [
+               ["starter", ~U[2026-01-01 00:00:00.000000Z], ~U[2026-02-01 00:00:00.000000Z]],
+               ["silver", ~U[2026-02-01 00:00:00.000000Z], @mar1],
+               ["enterprise", @mar1, ~U[2026-04-01 00:00:00.000000Z]],
+               ["future", ~U[2026-05-01 00:00:00.000000Z], ~U[2026-06-01 00:00:00.000000Z]]
+             ] = subscription_timeline(2)
+    end
+
+    test "without explicit as_of, splits only currently valid open-ended versions and leaves history alone" do
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, seats, valid_at) VALUES
+        (11, 'past1',    NULL, 1, tstzrange('2020-01-01','2021-01-01','[)')),
+        (11, 'current1', NULL, 2, tstzrange('2021-01-01', NULL, '[)')),
+        (12, 'past2',    NULL, 1, tstzrange('2020-01-01','2021-01-01','[)')),
+        (12, 'current2', NULL, 2, tstzrange('2021-01-01', NULL, '[)'))
+      """)
+
+      sub11 = Ash.get!(Subscription, 11)
+      sub12 = Ash.get!(Subscription, 12)
+
+      %Ash.BulkResult{status: :success, records: records} =
+        Ash.update_many(
+          [{sub11, %{tier: "new1"}}, {sub12, %{tier: "new2"}}],
+          Subscription,
+          :change_tier,
+          return_records?: true,
+          return_errors?: true
+        )
+
+      assert length(records) == 2
+      by_id = Map.new(records, &{&1.id, &1})
+      assert by_id[11].tier == "new1"
+      assert %Ash.Range{upper: nil} = by_id[11].valid_at
+      assert by_id[12].tier == "new2"
+      assert %Ash.Range{upper: nil} = by_id[12].valid_at
+
+      assert [
+               ["past1", ~U[2020-01-01 00:00:00.000000Z], ~U[2021-01-01 00:00:00.000000Z]],
+               ["current1", ~U[2021-01-01 00:00:00.000000Z], split11],
+               ["new1", split11, nil]
+             ] = subscription_timeline(11)
+
+      assert [
+               ["past2", ~U[2020-01-01 00:00:00.000000Z], ~U[2021-01-01 00:00:00.000000Z]],
+               ["current2", ~U[2021-01-01 00:00:00.000000Z], split12],
+               ["new2", split12, nil]
+             ] = subscription_timeline(12)
+    end
+
+    test "supports heterogeneous per-row inputs including explicit nil vs omitted" do
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, seats, valid_at) VALUES
+        (4, 'alpha', 10, 10, tstzrange('2026-02-01','2026-04-01','[)'))
+      """)
+
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub4] = Subscription |> Ash.Query.filter(id == 4) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      # End-to-end via Ash.update_many:
+      # - sub1 updates only :tier (keeps seats=5)
+      # - sub2 sets :tier explicitly to nil and updates :seats to 12
+      # - sub4 updates only :seats to 99 (keeps tier="alpha")
+      %Ash.BulkResult{status: :success, records: records} =
+        Ash.update_many(
+          [
+            {sub1, %{tier: "platinum"}},
+            {sub2, %{tier: nil, seats: 12}},
+            {sub4, %{seats: 99}}
+          ],
+          Subscription,
+          :update,
+          context: %{private: %{as_of: @mar1}},
+          return_records?: true,
+          return_errors?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+      assert %{tier: "platinum", seats: 5} = by_id[1]
+      assert %{tier: nil, seats: 12} = by_id[2]
+      assert %{tier: "alpha", seats: 99} = by_id[4]
+
+      assert [
+               ["bronze", 3, ~U[2026-01-01 00:00:00.000000Z]],
+               ["gold", 5, ~U[2026-02-01 00:00:00.000000Z]],
+               ["platinum", 5, @mar1]
+             ] = seats_timeline(1)
+
+      assert [
+               ["starter", 2, ~U[2026-01-01 00:00:00.000000Z]],
+               ["silver", 6, ~U[2026-02-01 00:00:00.000000Z]],
+               [nil, 12, @mar1],
+               ["future", 8, ~U[2026-05-01 00:00:00.000000Z]]
+             ] = seats_timeline(2)
+
+      assert [
+               ["alpha", 10, ~U[2026-02-01 00:00:00.000000Z]],
+               ["alpha", 99, @mar1]
+             ] = seats_timeline(4)
+    end
+
+    test "single-statement data layer update_many handles per-row present flags (explicit nil vs omitted)" do
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, seats, valid_at) VALUES
+        (4, 'alpha', 10, 10, tstzrange('2026-02-01','2026-04-01','[)'))
+      """)
+
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub4] = Subscription |> Ash.Query.filter(id == 4) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      cs1 = %{Ash.Changeset.new(sub1) | attributes: %{tier: "platinum"}, as_of: @mar1}
+      cs2 = %{Ash.Changeset.new(sub2) | attributes: %{tier: nil, seats: 12}, as_of: @mar1}
+      cs4 = %{Ash.Changeset.new(sub4) | attributes: %{seats: 99}, as_of: @mar1}
+
+      {{:ok, records}, queries} =
+        count_dml_queries(fn ->
+          AshPostgres.DataLayer.update_many(Subscription, [cs1, cs2, cs4], %{
+            return_records?: true
+          })
+        end)
+
+      assert length(queries) == 1
+      by_id = Map.new(records, &{&1.id, &1})
+      assert %{tier: "platinum", seats: 5} = by_id[1]
+      assert %{tier: nil, seats: 12} = by_id[2]
+      assert %{tier: "alpha", seats: 99} = by_id[4]
+
+      assert [
+               ["starter", 2, ~U[2026-01-01 00:00:00.000000Z]],
+               ["silver", 6, ~U[2026-02-01 00:00:00.000000Z]],
+               [nil, 12, @mar1],
+               ["future", 8, ~U[2026-05-01 00:00:00.000000Z]]
+             ] = seats_timeline(2)
+    end
+
+    test "groups changesets with differing as_of values cleanly inside a transaction" do
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@jan15) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      cs1 = %{Ash.Changeset.new(sub1) | attributes: %{tier: "jan-tier"}, as_of: @jan15}
+      cs2 = %{Ash.Changeset.new(sub2) | attributes: %{tier: "mar-tier"}, as_of: @mar1}
+
+      assert {:ok, records} =
+               AshPostgres.DataLayer.update_many(Subscription, [cs1, cs2], %{
+                 return_records?: true
+               })
+
+      by_id = Map.new(records, &{&1.id, &1})
+      assert by_id[1].tier == "jan-tier"
+      assert %Ash.Range{lower: @jan15, upper: ~U[2026-02-01 00:00:00.000000Z]} = by_id[1].valid_at
+      assert by_id[2].tier == "mar-tier"
+      assert %Ash.Range{lower: @mar1, upper: ~U[2026-04-01 00:00:00.000000Z]} = by_id[2].valid_at
+
+      assert [
+               ["bronze", ~U[2026-01-01 00:00:00.000000Z], @jan15],
+               ["jan-tier", @jan15, ~U[2026-02-01 00:00:00.000000Z]],
+               ["gold", ~U[2026-02-01 00:00:00.000000Z], ~U[2026-04-01 00:00:00.000000Z]]
+             ] = subscription_timeline(1)
+
+      assert [
+               ["starter", ~U[2026-01-01 00:00:00.000000Z], ~U[2026-02-01 00:00:00.000000Z]],
+               ["silver", ~U[2026-02-01 00:00:00.000000Z], @mar1],
+               ["mar-tier", @mar1, ~U[2026-04-01 00:00:00.000000Z]],
+               ["future", ~U[2026-05-01 00:00:00.000000Z], ~U[2026-06-01 00:00:00.000000Z]]
+             ] = subscription_timeline(2)
+    end
+
+    test "applies shared atomics, changeset.filter, and surfaces StaleRecord / NotFound for unmatched rows" do
+      # Add id=4 with seats=2 at @mar1 so it fails the `seats >= 5` filter on :upgrade_high_seats.
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, seats, valid_at) VALUES
+        (4, 'small', 10, 2, tstzrange('2026-02-01','2026-04-01','[)'))
+      """)
+
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      [expired] =
+        Subscription |> Ash.Query.filter(id == 3) |> Ash.Query.as_of(@jan15) |> Ash.read!()
+
+      [small] = Subscription |> Ash.Query.filter(id == 4) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      ghost = %{sub1 | id: 998}
+
+      %Ash.BulkResult{status: :partial_success, records: records, errors: errors} =
+        Ash.update_many(
+          [
+            {sub1, %{tier: "gold-plus"}},
+            {sub2, %{tier: "silver-plus"}},
+            {expired, %{tier: "nope"}},
+            {small, %{tier: "nope"}},
+            {ghost, %{tier: "nope"}},
+            {999, %{tier: "nope"}}
+          ],
+          Subscription,
+          :upgrade_high_seats,
+          context: %{private: %{as_of: @mar1}},
+          return_records?: true,
+          return_errors?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+      assert Map.keys(by_id) |> Enum.sort() == [1, 2]
+      assert %{tier: "gold-plus", seats: 6} = by_id[1]
+      assert %{tier: "silver-plus", seats: 7} = by_id[2]
+
+      # expired, small (filtered out), and ghost -> StaleRecord; bare id 999 -> NotFound.
+      error_counts = Enum.frequencies_by(errors, & &1.__struct__)
+
+      assert error_counts == %{
+               Ash.Error.Changes.StaleRecord => 3,
+               Ash.Error.Query.NotFound => 1
+             }
+
+      # Unmatched rows untouched.
+      assert [["expired", ~U[2026-01-01 00:00:00.000000Z], ~U[2026-02-01 00:00:00.000000Z]]] =
+               subscription_timeline(3)
+
+      assert [["small", 2, ~U[2026-02-01 00:00:00.000000Z]]] = seats_timeline(4)
+    end
+
+    test "anchors now() in atomics and filter, and uses savepoint for ash_raise_error validations" do
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      # :add_seat_before_april checks `now() < 2026-04-01`: anchored to @mar1 -> matches both.
+      %Ash.BulkResult{status: :success, records: records} =
+        Ash.update_many(
+          [{sub1, %{}}, {sub2, %{}}],
+          Subscription,
+          :add_seat_before_april,
+          context: %{private: %{as_of: @mar1}},
+          return_records?: true,
+          return_errors?: true
+        )
+
+      by_id = Map.new(records, &{&1.id, &1})
+      assert by_id[1].seats == 6
+      assert by_id[2].seats == 7
+
+      # :validated_touch raises via ash_raise_error when activated_at (feb 15) >= now().
+      # At @jan15, validation fails cleanly via savepoint without crashing the transaction.
+      [bronze] =
+        Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@jan15) |> Ash.read!()
+
+      assert %Ash.BulkResult{status: :error, errors: [_ | _]} =
+               Ash.update_many(
+                 [{bronze, %{}}],
+                 Subscription,
+                 :validated_touch,
+                 context: %{private: %{as_of: @jan15}},
+                 return_records?: true,
+                 return_errors?: true
+               )
+
+      # At @mar1, activated_at (feb 15) < @mar1 passes validation.
+      assert %Ash.BulkResult{status: :success, records: [%{id: 1, seats: 7}]} =
+               Ash.update_many(
+                 [{sub1, %{}}],
+                 Subscription,
+                 :validated_touch,
+                 context: %{private: %{as_of: @mar1}},
+                 return_records?: true,
+                 return_errors?: true
+               )
+    end
+
+    test "applies pure atomic expressions across multiple records in one statement" do
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      pinned_recorded_at = DateTime.utc_now()
+
+      {%Ash.BulkResult{status: :success, records: records}, queries} =
+        count_dml_queries(fn ->
+          Ash.update_many(
+            [{sub1, %{}}, {sub2, %{}}],
+            Subscription,
+            :add_seat,
+            context: %{private: %{as_of: @mar1, temporal_recorded_at: pinned_recorded_at}},
+            return_records?: true,
+            return_errors?: true
+          )
+        end)
+
+      assert length(queries) == 1
+      by_id = Map.new(records, &{&1.id, &1.seats})
+      assert by_id == %{1 => 6, 2 => 7}
+
+      assert [
+               ["bronze", 3, ~U[2026-01-01 00:00:00.000000Z]],
+               ["gold", 5, ~U[2026-02-01 00:00:00.000000Z]],
+               ["gold", 6, @mar1]
+             ] = seats_timeline(1)
+
+      assert [
+               ["starter", 2, ~U[2026-01-01 00:00:00.000000Z]],
+               ["silver", 6, ~U[2026-02-01 00:00:00.000000Z]],
+               ["silver", 7, @mar1],
+               ["future", 8, ~U[2026-05-01 00:00:00.000000Z]]
+             ] = seats_timeline(2)
+    end
+
+    test "supports exists subqueries over temporal relationships in changeset.filter" do
+      TemporalTestRepo.query!("""
+      INSERT INTO tier (id, name, valid_at) VALUES
+        (11, 'other', tstzrange('2026-01-01','2026-06-01','[)'))
+      """)
+
+      TemporalTestRepo.query!("""
+      INSERT INTO subscription (id, tier, tier_id, seats, valid_at) VALUES
+        (4, 'other-sub', 11, 5, tstzrange('2026-02-01','2026-04-01','[)'))
+      """)
+
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub4] = Subscription |> Ash.Query.filter(id == 4) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      filter =
+        Subscription
+        |> Ash.Query.filter(exists(tier_record, name == "basic"))
+        |> Map.get(:filter)
+
+      cs1 = %{
+        Ash.Changeset.new(sub1)
+        | attributes: %{tier: "matched"},
+          filter: filter,
+          as_of: @mar1
+      }
+
+      cs4 = %{
+        Ash.Changeset.new(sub4)
+        | attributes: %{tier: "unmatched"},
+          filter: filter,
+          as_of: @mar1
+      }
+
+      assert {:ok, [updated]} =
+               AshPostgres.DataLayer.update_many(Subscription, [cs1, cs4], %{
+                 return_records?: true
+               })
+
+      assert updated.id == 1
+      assert updated.tier == "matched"
+
+      assert [["other-sub", ~U[2026-02-01 00:00:00.000000Z], ~U[2026-04-01 00:00:00.000000Z]]] =
+               subscription_timeline(4)
+    end
+
+    test "supports action_select omitting both primary key and temporal period" do
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      cs1 = %{Ash.Changeset.new(sub1) | attributes: %{tier: "platinum"}, as_of: @mar1}
+
+      assert {:ok, [%Subscription{tier: "platinum"}]} =
+               AshPostgres.DataLayer.update_many(Subscription, [cs1], %{
+                 return_records?: true,
+                 action_select: [:tier]
+               })
+    end
+
+    test "surfaces identity exclusion constraint violations cleanly" do
+      Ash.create!(Member, %{id: 1, email: "a@example.com"}, as_of: @jan15)
+      m2 = Ash.create!(Member, %{id: 2, email: "b@example.com"}, as_of: @jan15)
+
+      assert %Ash.BulkResult{status: :error, errors: [error]} =
+               Ash.update_many(
+                 [{m2, %{email: "a@example.com"}}],
+                 Member,
+                 :update,
+                 context: %{private: %{as_of: @mar1}},
+                 return_errors?: true
+               )
+
+      assert Exception.message(error) =~ "email"
+    end
+
+    test "supports return_records?: false (both via Ash.update_many and DataLayer.update_many)" do
+      [sub1] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+      [sub2] = Subscription |> Ash.Query.filter(id == 2) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      assert %Ash.BulkResult{status: :success, records: nil} =
+               Ash.update_many(
+                 [{sub1, %{tier: "platinum"}}],
+                 Subscription,
+                 :change_tier,
+                 context: %{private: %{as_of: @mar1}},
+                 return_records?: false,
+                 return_errors?: true
+               )
+
+      assert [
+               ["bronze", ~U[2026-01-01 00:00:00.000000Z], ~U[2026-02-01 00:00:00.000000Z]],
+               ["gold", ~U[2026-02-01 00:00:00.000000Z], @mar1],
+               ["platinum", @mar1, ~U[2026-04-01 00:00:00.000000Z]]
+             ] = subscription_timeline(1)
+
+      # Direct data layer call with return_records?: false returns :ok and still splits.
+      cs2 = %{Ash.Changeset.new(sub2) | attributes: %{tier: "enterprise"}, as_of: @mar1}
+
+      assert :ok =
+               AshPostgres.DataLayer.update_many(Subscription, [cs2], %{return_records?: false})
+
+      assert [
+               ["starter", ~U[2026-01-01 00:00:00.000000Z], ~U[2026-02-01 00:00:00.000000Z]],
+               ["silver", ~U[2026-02-01 00:00:00.000000Z], @mar1],
+               ["enterprise", @mar1, ~U[2026-04-01 00:00:00.000000Z]],
+               ["future", ~U[2026-05-01 00:00:00.000000Z], ~U[2026-06-01 00:00:00.000000Z]]
+             ] = subscription_timeline(2)
+    end
+
+    test "supports bounded range as_of spanning two versions, returning one record per input" do
+      [bronze] =
+        Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@jan15) |> Ash.read!()
+
+      portion = %Ash.Range{lower: @jan15, upper: @mar1, bounds: :"[)"}
+
+      %Ash.BulkResult{status: :success, records: [written]} =
+        Ash.update_many(
+          [{bronze, %{tier: "promo"}}],
+          Subscription,
+          :change_tier,
+          context: %{private: %{as_of: portion}},
+          return_records?: true,
+          return_errors?: true
+        )
+
+      # Returns the earliest carved slice (one record for the input, not two).
+      assert %{
+               id: 1,
+               tier: "promo",
+               valid_at: %Ash.Range{lower: @jan15, upper: ~U[2026-02-01 00:00:00.000000Z]}
+             } = written
+
+      assert [
+               ["bronze", ~U[2026-01-01 00:00:00.000000Z], @jan15],
+               ["promo", @jan15, ~U[2026-02-01 00:00:00.000000Z]],
+               ["promo", ~U[2026-02-01 00:00:00.000000Z], @mar1],
+               ["gold", @mar1, ~U[2026-04-01 00:00:00.000000Z]]
+             ] = subscription_timeline(1)
+    end
+  end
+
   describe "bulk_update / update_many" do
     # The split point is sourced from the query context as_of
     # (via `temporal_from_bound`), which carries it for both single and bulk.
@@ -1468,6 +1993,32 @@ defmodule AshPostgres.TemporalTest do
 
       assert [["zach@example.com", @jan15, @mar1], ["zach@elixir.com", @mar1, nil]] =
                member_timeline(1)
+    end
+
+    test "an update_many returning records that omit the private period splits in one statement" do
+      Ash.create!(Member, %{id: 2, email: "alice@example.com"}, as_of: @jan15)
+      m1 = Ash.get!(Member, 1, as_of: @mar1)
+      m2 = Ash.get!(Member, 2, as_of: @mar1)
+
+      assert %Ash.BulkResult{status: :success, records: records} =
+               Ash.update_many(
+                 [{m1, %{email: "zach@elixir.com"}}, {m2, %{email: "alice@elixir.com"}}],
+                 Member,
+                 :update,
+                 context: %{private: %{as_of: @mar1}},
+                 select: [:id, :email],
+                 return_records?: true,
+                 return_errors?: true
+               )
+
+      by_id = Map.new(records, &{&1.id, to_string(&1.email)})
+      assert by_id == %{1 => "zach@elixir.com", 2 => "alice@elixir.com"}
+
+      assert [["zach@example.com", @jan15, @mar1], ["zach@elixir.com", @mar1, nil]] =
+               member_timeline(1)
+
+      assert [["alice@example.com", @jan15, @mar1], ["alice@elixir.com", @mar1, nil]] =
+               member_timeline(2)
     end
 
     for lower <- [:jan15, nil] do
@@ -1901,6 +2452,29 @@ defmodule AshPostgres.TemporalTest do
       refute recorded_since?(gold_recorded, before)
       assert recorded_since?(platinum_recorded, before)
     end
+
+    test "an update_many restamps the versions it opens and preserves recorded_at on split leftovers" do
+      before = DateTime.utc_now()
+      gold = subscription_at(1, @mar1)
+
+      assert %Ash.BulkResult{status: :success, records: [updated]} =
+               Ash.update_many(
+                 [{gold, %{tier: "platinum"}}],
+                 Subscription,
+                 :change_tier,
+                 context: %{private: %{as_of: @mar1}},
+                 return_records?: true,
+                 return_errors?: true
+               )
+
+      assert DateTime.compare(updated.recorded_at, before) in [:eq, :gt]
+
+      assert [["bronze", _], ["gold", gold_recorded], ["platinum", platinum_recorded]] =
+               recorded_timeline(1)
+
+      refute recorded_since?(gold_recorded, before)
+      assert recorded_since?(platinum_recorded, before)
+    end
   end
 
   describe "a resource in a non-default schema" do
@@ -1965,6 +2539,30 @@ defmodule AshPostgres.TemporalTest do
 
       assert [["basic", _, @mar1], ["pro", @mar1, nil]] = scoped_timeline(1)
     end
+
+    test "an update_many splits the schema-qualified table" do
+      TemporalTestRepo.query!(
+        "INSERT INTO temporal_scoped.scoped_plan (id, name, valid_at) VALUES (2, 'team', tstzrange('2026-01-01', NULL, '[)'))"
+      )
+
+      p1 = Ash.get!(ScopedPlan, 1, as_of: @mar1)
+      p2 = Ash.get!(ScopedPlan, 2, as_of: @mar1)
+
+      assert %Ash.BulkResult{status: :success, records: records} =
+               Ash.update_many(
+                 [{p1, %{name: "pro"}}, {p2, %{name: "enterprise"}}],
+                 ScopedPlan,
+                 :rename,
+                 context: %{private: %{as_of: @mar1}},
+                 return_records?: true,
+                 return_errors?: true
+               )
+
+      by_id = Map.new(records, &{&1.id, &1.name})
+      assert by_id == %{1 => "pro", 2 => "enterprise"}
+      assert [["basic", _, @mar1], ["pro", @mar1, nil]] = scoped_timeline(1)
+      assert [["team", _, @mar1], ["enterprise", @mar1, nil]] = scoped_timeline(2)
+    end
   end
 
   describe "writes honor the action timeout" do
@@ -2019,6 +2617,19 @@ defmodule AshPostgres.TemporalTest do
                |> Ash.Changeset.for_update(:change_tier_nonatomic, %{tier: "pro"}, as_of: @mar1)
                |> slow_filter()
                |> Ash.update(timeout: 100, atomic_upgrade?: false)
+
+      assert Exception.message(error) =~ @timeout_error
+    end
+
+    test "a temporal update_many" do
+      [gold] = Subscription |> Ash.Query.filter(id == 1) |> Ash.Query.as_of(@mar1) |> Ash.read!()
+
+      cs =
+        %{Ash.Changeset.new(gold) | attributes: %{tier: "pro"}, as_of: @mar1, timeout: 100}
+        |> slow_filter()
+
+      assert {:error, error} =
+               AshPostgres.DataLayer.update_many(Subscription, [cs], %{return_records?: true})
 
       assert Exception.message(error) =~ @timeout_error
     end

@@ -704,9 +704,17 @@ defmodule AshPostgres.DataLayer do
   def can?(_, :destroy_query), do: true
 
   def can?(resource, :update_many) do
-    # `update_many` is implemented with a single SQL MERGE, which (with RETURNING + merge_action)
-    # requires PostgreSQL 17, and the same tenant-management restriction as `update_query`.
-    AshPostgres.DataLayer.Info.pg_version_matches?(resource, ">= 17.0.0") &&
+    # Non-temporal `update_many` uses SQL `MERGE ... RETURNING` (PostgreSQL 17+);
+    # temporal `update_many` splits periods with PG18 `RETURNING old`. Both share
+    # the tenant-management restriction of `update_query`.
+    min_version =
+      if Ash.Resource.Info.temporal?(resource) do
+        ">= 18.0.0"
+      else
+        ">= 17.0.0"
+      end
+
+    AshPostgres.DataLayer.Info.pg_version_matches?(resource, min_version) &&
       !AshPostgres.DataLayer.Info.manage_tenant_update?(resource)
   end
 
@@ -2993,99 +3001,87 @@ defmodule AshPostgres.DataLayer do
 
   @impl true
   @doc false
-  # Updates many records, each with its own changes, as a single SQL MERGE (PostgreSQL 17+).
+  # Updates many records, each with its own changes. Non-temporal resources run as a single SQL
+  # MERGE (PostgreSQL 17+); temporal resources split each record's version(s) at `as_of` in a
+  # VALUES-driven data-modifying CTE (PostgreSQL 18+, one statement per distinct `as_of`).
   # Each changeset targets one record by primary key (`changeset.data`); `changeset.attributes`
   # are this record's changes and `changeset.atomics` are shared across the batch. Records that
-  # are no longer present are simply not returned (`WHEN NOT MATCHED THEN DO NOTHING`); the action
-  # layer diffs the returned records against the changesets to surface NotFound/Stale errors.
+  # are no longer present are simply not returned; the action layer diffs the returned records
+  # against the changesets to surface NotFound/Stale errors.
   def update_many(resource, changesets, options) do
-    changesets = Enum.to_list(changesets)
+    case Enum.to_list(changesets) do
+      [] ->
+        if options[:return_records?], do: {:ok, []}, else: :ok
+
+      changesets ->
+        do_update_many(resource, changesets, options)
+    end
+  end
+
+  defp do_update_many(resource, changesets, options) do
     changeset = Enum.at(changesets, 0)
     repo = AshSql.dynamic_repo(resource, AshPostgres.SqlImplementation, changeset)
-    opts = AshSql.repo_opts(repo, AshPostgres.SqlImplementation, nil, options[:tenant], resource)
+    tenant = Map.get(changeset, :to_tenant) || options[:tenant]
 
     opts =
-      if options[:return_records?] do
-        returning =
-          case options[:action_select] do
-            nil -> true
-            [] -> Ash.Resource.Info.primary_key(resource)
-            fields -> fields
-          end
+      AshSql.repo_opts(
+        repo,
+        AshPostgres.SqlImplementation,
+        changeset.timeout,
+        tenant,
+        resource,
+        changeset.context
+      )
 
-        Keyword.put(opts, :returning, returning)
+    opts =
+      if schema = changeset.context[:data_layer][:schema] do
+        Keyword.put(opts, :prefix, schema)
       else
         opts
       end
 
+    returning =
+      if options[:return_records?] do
+        case options[:action_select] do
+          nil -> true
+          [] -> Ash.Resource.Info.primary_key(resource)
+          fields -> fields
+        end
+      else
+        false
+      end
+
     source = resolve_source(resource, changeset)
     pkey = Ash.Resource.Info.primary_key(resource)
-    %{atomics: atomics, filter: filter} = changeset
+    table = source_table(source, resource)
 
     try do
-      # Each entry carries the primary key (for matching) plus this record's changed attributes.
-      entries =
-        Enum.map(changesets, fn cs -> Map.merge(Map.take(cs.data, pkey), cs.attributes) end)
-
-      {set_values, present_columns} = update_many_set(resource, changesets)
-
-      base_query =
-        from(row in source, as: ^0)
-        |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
-
-      set_query =
-        case AshSql.Atomics.query_with_atomics(
-               resource,
-               base_query,
-               nil,
-               atomics,
-               %{},
-               set_values
-             ) do
-          {:empty, _query} ->
-            raise "Cannot `update_many` with no changes."
-
-          {:ok, query} ->
-            query
-
-          {:error, error} ->
-            raise Ash.Error.to_ash_error(error)
-        end
-
-      when_matched_condition_query =
-        if filter, do: merge_filter_query(resource, source, filter)
-
-      {on_query, source_fields} = build_merge_on_query(resource, source, pkey, changeset)
-
-      table = source_table(source, resource)
-
-      opts =
-        if schema = changeset.context[:data_layer][:schema] do
-          Keyword.put(opts, :prefix, schema)
-        else
-          opts
-        end
-
-      savepoint_query =
-        combine_expression_accumulators(set_query, [when_matched_condition_query, on_query])
-
       result =
-        with_savepoint(repo, savepoint_query, fn ->
-          AshPostgres.Merge.merge_all(repo,
-            resource: resource,
-            table: table,
-            prefix: opts[:prefix],
-            entries: entries,
-            on_query: on_query,
-            source_fields: source_fields,
-            extra_source_columns: present_columns,
-            set_query: set_query,
-            when_matched_condition_query: when_matched_condition_query,
-            on_not_matched: :do_nothing,
-            returning: opts[:returning],
-            report_action?: true
+        if Ash.Resource.Info.temporal?(resource) do
+          temporal_update_many(
+            repo,
+            resource,
+            changesets,
+            source,
+            table,
+            pkey,
+            tenant,
+            returning,
+            opts
           )
-        end)
+        else
+          merge_update_many(
+            repo,
+            resource,
+            changesets,
+            changeset,
+            source,
+            table,
+            pkey,
+            returning,
+            opts
+          )
+        end
 
       case result do
         {_, nil} -> :ok
@@ -3100,6 +3096,237 @@ defmodule AshPostgres.DataLayer do
           resource
         )
     end
+  end
+
+  defp merge_update_many(
+         repo,
+         resource,
+         changesets,
+         changeset,
+         source,
+         table,
+         pkey,
+         returning,
+         opts
+       ) do
+    %{atomics: atomics, filter: filter} = changeset
+
+    # Each entry carries the primary key (for matching) plus this record's changed attributes.
+    entries =
+      Enum.map(changesets, fn cs -> Map.merge(Map.take(cs.data, pkey), cs.attributes) end)
+
+    {set_values, present_columns} = update_many_set(resource, changesets)
+
+    base_query =
+      from(row in source, as: ^0)
+      |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
+
+    set_query =
+      case AshSql.Atomics.query_with_atomics(
+             resource,
+             base_query,
+             nil,
+             atomics,
+             %{},
+             set_values
+           ) do
+        {:empty, _query} ->
+          raise "Cannot `update_many` with no changes."
+
+        {:ok, query} ->
+          query
+
+        {:error, error} ->
+          raise Ash.Error.to_ash_error(error)
+      end
+
+    when_matched_condition_query =
+      if filter, do: merge_filter_query(resource, source, filter)
+
+    {on_query, source_fields} = build_merge_on_query(resource, source, pkey, changeset)
+
+    savepoint_query =
+      combine_expression_accumulators(set_query, [when_matched_condition_query, on_query])
+
+    with_savepoint(repo, savepoint_query, fn ->
+      AshPostgres.Merge.merge_all(repo,
+        resource: resource,
+        table: table,
+        prefix: opts[:prefix],
+        entries: entries,
+        on_query: on_query,
+        source_fields: source_fields,
+        extra_source_columns: present_columns,
+        set_query: set_query,
+        when_matched_condition_query: when_matched_condition_query,
+        on_not_matched: :do_nothing,
+        returning: returning,
+        report_action?: true
+      )
+    end)
+  end
+
+  defp temporal_update_many(
+         repo,
+         resource,
+         changesets,
+         source,
+         table,
+         pkey,
+         tenant,
+         returning,
+         repo_opts
+       ) do
+    fallback_now = DateTime.utc_now()
+    prefix = repo_opts[:prefix]
+
+    {prepared_groups, savepoint_queries} =
+      changesets
+      |> Enum.group_by(&temporal_update_many_as_of(&1, fallback_now))
+      |> Enum.map(fn {as_of, group} ->
+        prepare_temporal_update_many_group(
+          resource,
+          group,
+          as_of,
+          source,
+          table,
+          pkey,
+          prefix,
+          tenant,
+          returning,
+          repo_opts
+        )
+      end)
+      |> Enum.unzip()
+
+    [first_savepoint | rest_savepoints] = savepoint_queries
+    savepoint_query = combine_expression_accumulators(first_savepoint, rest_savepoints)
+
+    run = fn ->
+      with_savepoint(repo, savepoint_query, fn ->
+        initial = {0, if(returning, do: [], else: nil)}
+
+        Enum.reduce(prepared_groups, initial, fn group_opts, {count_acc, records_acc} ->
+          {count, records} = AshPostgres.Temporal.update_many(repo, group_opts)
+
+          new_records = if records_acc, do: records_acc ++ records, else: nil
+          {count_acc + count, new_records}
+        end)
+      end)
+    end
+
+    if match?([_, _ | _], prepared_groups) do
+      AshPostgres.Temporal.transaction(repo, repo_opts, run)
+    else
+      run.()
+    end
+  end
+
+  defp prepare_temporal_update_many_group(
+         resource,
+         group,
+         as_of,
+         source,
+         table,
+         pkey,
+         prefix,
+         tenant,
+         returning,
+         repo_opts
+       ) do
+    changeset = hd(group)
+    %{atomics: atomics, filter: filter} = changeset
+
+    resolved_as_of = Ash.Temporal.resolve_write_as_of(as_of)
+
+    bindings_context =
+      changeset.context
+      |> Map.put_new(:private, %{})
+      |> put_in([:private, :as_of], resolved_as_of)
+      |> Map.put_new(:shared, %{})
+      |> put_in([:shared, :as_of], resolved_as_of)
+
+    query_opts = [context: bindings_context, prefix: prefix, tenant: tenant]
+
+    entries =
+      Enum.map(group, fn cs -> Map.merge(Map.take(cs.data, pkey), cs.attributes) end)
+
+    {set_values, present_columns} = update_many_set(resource, group)
+    base_query = update_many_base_query(resource, source, query_opts)
+
+    set_query =
+      case AshSql.Atomics.query_with_atomics(
+             resource,
+             base_query,
+             nil,
+             atomics,
+             %{},
+             set_values
+           ) do
+        {:empty, _query} ->
+          raise "Cannot `update_many` with no changes."
+
+        {:ok, query} ->
+          query
+
+        {:error, error} ->
+          raise Ash.Error.to_ash_error(error)
+      end
+
+    when_matched_condition_query =
+      if filter, do: merge_filter_query(resource, source, filter, query_opts)
+
+    {on_query, source_fields} =
+      build_merge_on_query(resource, source, pkey, changeset, query_opts)
+
+    savepoint_query =
+      combine_expression_accumulators(set_query, [when_matched_condition_query, on_query])
+
+    group_opts = [
+      resource: resource,
+      table: table,
+      prefix: prefix,
+      as_of: as_of,
+      repo_opts: repo_opts,
+      entries: entries,
+      on_query: on_query,
+      source_fields: source_fields,
+      extra_source_columns: present_columns,
+      set_query: set_query,
+      when_matched_condition_query: when_matched_condition_query,
+      returning: returning,
+      report_action?: true
+    ]
+
+    {group_opts, savepoint_query}
+  end
+
+  defp temporal_update_many_as_of(changeset, fallback_now) do
+    case changeset.as_of || get_in(changeset.context, [:private, :as_of]) do
+      %Ash.Range{} = period -> period
+      nil -> fallback_now
+      :now -> fallback_now
+      other -> Ash.Temporal.resolve_write_as_of(other)
+    end
+  end
+
+  defp update_many_base_query(resource, source, query_opts) do
+    context = Keyword.get(query_opts, :context, %{})
+    prefix = Keyword.get(query_opts, :prefix)
+    tenant = Keyword.get(query_opts, :tenant)
+
+    from(row in source, as: ^0)
+    |> then(fn query ->
+      if prefix, do: Ecto.Query.put_query_prefix(query, prefix), else: query
+    end)
+    |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation, context)
+    |> then(fn query ->
+      if tenant do
+        Map.update!(query, :__ash_bindings__, &Map.put_new(&1, :tenant, tenant))
+      else
+        query
+      end
+    end)
   end
 
   # Single pass over the batch: an attribute set by *every* changeset is copied straight from the
@@ -3338,10 +3565,8 @@ defmodule AshPostgres.DataLayer do
   # Builds a `SELECT 1 ... WHERE <filter>` query whose rendered WHERE clause AshPostgres.Merge
   # extracts and splices into a MERGE condition. Built from the same `from(row in source, as: ^0)`
   # shape as the SET query so Ecto emits a consistent target alias across all clauses.
-  defp merge_filter_query(resource, source, filter) do
-    query =
-      from(row in source, as: ^0)
-      |> AshSql.Bindings.default_bindings(resource, AshPostgres.SqlImplementation)
+  defp merge_filter_query(resource, source, filter, query_opts \\ []) do
+    query = update_many_base_query(resource, source, query_opts)
 
     case AshSql.Filter.filter(query, filter, resource) do
       {:ok, query} -> Ecto.Query.select(query, 1)
@@ -3352,7 +3577,7 @@ defmodule AshPostgres.DataLayer do
   # Builds the rendered `ON` query for a MERGE: a key-match expression for each key, combined with
   # the resource base_filter (applied by `Ash.Query.new/1`). Also returns the attributes the
   # incoming (`EXCLUDED`) side references, which must be present on the source.
-  defp build_merge_on_query(resource, source, keys, changeset) do
+  defp build_merge_on_query(resource, source, keys, changeset, query_opts \\ []) do
     {match_expressions, source_fields} =
       Enum.map_reduce(keys, [], fn key, acc ->
         {expression, fields} = key_match_expression(resource, key, changeset)
@@ -3368,7 +3593,7 @@ defmodule AshPostgres.DataLayer do
       |> Ash.Query.do_filter(match_expression)
       |> Map.get(:filter)
 
-    {merge_filter_query(resource, source, filter), Enum.uniq(source_fields)}
+    {merge_filter_query(resource, source, filter, query_opts), Enum.uniq(source_fields)}
   end
 
   # `<key on the existing row> == <key on the incoming row>`. Returns the match expression and

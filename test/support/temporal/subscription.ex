@@ -82,6 +82,21 @@ defmodule AshPostgres.Test.Temporal.Subscription do
       accept([:tier])
     end
 
+    # Multi-attribute atomic update — used to test heterogeneous `update_many` inputs
+    # (different subsets of fields per row, explicit `nil` vs omitted).
+    update :update do
+      require_atomic?(true)
+      accept([:tier, :seats, :activated_at])
+    end
+
+    # Combines per-row input, a `changeset.filter`, and a shared atomic expression.
+    update :upgrade_high_seats do
+      require_atomic?(true)
+      accept([:tier])
+      change(filter(expr(seats >= 5)))
+      change(atomic_update(:seats, expr(seats + 1)))
+    end
+
     # Non-atomic update — exercises the single-row `update/2` data layer path.
     update :change_tier_nonatomic do
       require_atomic?(false)

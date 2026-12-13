@@ -437,6 +437,254 @@ defmodule AshPostgres.Temporal do
   defp portion(%Ash.Range{} = period), do: period
   defp portion(instant), do: %Ash.Range{lower: instant, upper: nil, bounds: :"[)"}
 
+  @doc """
+  Atomic temporal `update_many` for one `as_of` group.
+
+  PostgreSQL's `MERGE ... WHEN MATCHED` cannot split a row into a modified slice plus
+  inserted leftover rows, so this emits one `VALUES`-driven data-modifying CTE (using
+  PG18 `RETURNING old`, `"__leftovers"` with `OVERRIDING SYSTEM VALUE`, and `gate_ctes/2`
+  + `@attempts` retries for READ COMMITTED lost-update safety).
+
+  Options mirror `AshPostgres.Merge.merge_all/2`, plus:
+
+    * `:as_of` (required) - the instant or `%Ash.Range{}` portion for this group
+    * `:repo_opts` - options forwarded to `repo.query!/3` and `repo.transaction/2` (e.g. timeout)
+  """
+  def update_many(repo, opts) do
+    resource = Keyword.fetch!(opts, :resource)
+    entries = Keyword.fetch!(opts, :entries)
+
+    case entries do
+      [] ->
+        if opts[:returning], do: {0, []}, else: {0, nil}
+
+      entries ->
+        do_update_many(repo, resource, entries, opts)
+    end
+  end
+
+  defp do_update_many(repo, resource, entries, opts) do
+    table = Keyword.fetch!(opts, :table)
+    repo_opts = Keyword.get(opts, :repo_opts, [])
+    prefix = opts[:prefix] || repo_opts[:prefix] || repo.default_options(:insert_all)[:prefix]
+    qtable = quote_table(prefix, table)
+
+    as_of = Keyword.fetch!(opts, :as_of)
+    %Ash.Range{lower: lower, upper: upper} = portion(as_of)
+    bounds = if upper, do: [lower, upper], else: [lower]
+    counter = length(bounds)
+    range = "tstzrange($1::timestamptz, #{if upper, do: "$2::timestamptz", else: "NULL"})"
+
+    # 1. "__src" CTE -- VALUES source rendered, dumped, and cast by Ecto.
+    {values_sql, values_params} =
+      AshPostgres.Merge.build_values_source(
+        repo,
+        resource,
+        entries,
+        opts[:source_fields] || [],
+        opts[:extra_source_columns] || [],
+        counter
+      )
+
+    counter = counter + length(values_params)
+
+    # 2. Match predicate (primary keys + base_filter), rendered upstream.
+    {on_predicate_sql, on_predicate_params, counter, target_alias_from_on} =
+      AshPostgres.Merge.render_optional_where(repo, Keyword.fetch!(opts, :on_query), counter)
+
+    on_predicate_sql || raise(ArgumentError, "temporal update_many requires an ON condition")
+
+    # 3. Optional changeset filter predicate.
+    {when_matched_cond_sql, when_matched_cond_params, counter, target_alias_from_cond} =
+      AshPostgres.Merge.render_optional_where(
+        repo,
+        opts[:when_matched_condition_query],
+        counter
+      )
+
+    # 4. SET clause (per-row changes + shared atomics).
+    set_query = Keyword.fetch!(opts, :set_query)
+    {set_sql, set_params} = repo.to_sql(:update_all, set_query, counter: counter)
+    {target_alias_from_set, set_clause} = AshPostgres.Merge.extract_set_clause(set_sql)
+
+    target_alias =
+      AshPostgres.Merge.pick_target_alias([
+        target_alias_from_set,
+        target_alias_from_cond,
+        target_alias_from_on
+      ])
+
+    period_col = quote_name(source_col(resource, temporal_attribute(resource)))
+    period = "#{target_alias}.#{period_col}"
+
+    # An instant matches the single version valid AT `as_of` (leaving closed historical
+    # versions and untouched future versions alone); a range matches every version
+    # overlapping the portion.
+    period_pred =
+      case as_of do
+        %Ash.Range{} -> "(#{period} && #{range})"
+        _instant -> "(#{period} @> $1::timestamptz)"
+      end
+
+    where_pred =
+      if when_matched_cond_sql do
+        "#{period_pred} AND (#{when_matched_cond_sql})"
+      else
+        period_pred
+      end
+
+    matched =
+      ~s|FROM #{qtable} AS #{target_alias} JOIN "__src" AS EXCLUDED ON (#{on_predicate_sql}) | <>
+        "WHERE #{where_pred}"
+
+    {fpo_returning, final_select, returning_fields} =
+      build_update_many_returning(opts, resource, qtable, target_alias, period_col)
+
+    sql =
+      IO.iodata_to_binary([
+        ~s|WITH "__src" AS (|,
+        values_sql,
+        "), ",
+        gate_ctes(matched, target_alias),
+        ~s|"__fpo" AS (UPDATE |,
+        qtable,
+        " AS ",
+        target_alias,
+        " SET ",
+        set_clause,
+        ", ",
+        period_col,
+        " = ",
+        period,
+        " * ",
+        range,
+        ~s| FROM "__src" AS EXCLUDED WHERE (|,
+        on_predicate_sql,
+        ") AND ",
+        where_pred,
+        ~s| AND NOT (SELECT conflict FROM "__conflict") RETURNING |,
+        fpo_returning,
+        "), ",
+        leftovers_cte(resource, qtable, ~s|"__fpo"|, range),
+        " ",
+        final_select
+      ])
+
+    params =
+      bounds ++
+        values_params ++
+        on_predicate_params ++
+        when_matched_cond_params ++
+        set_params
+
+    result = write(repo, resource, sql, params, repo_opts)
+
+    if returning_fields do
+      records =
+        load_update_many_rows(
+          repo,
+          resource,
+          result.rows,
+          returning_fields,
+          %{source: table, prefix: prefix},
+          opts[:report_action?]
+        )
+
+      {length(records), records}
+    else
+      {result.rows |> hd() |> hd(), nil}
+    end
+  end
+
+  defp build_update_many_returning(opts, resource, qtable, target_alias, period_col) do
+    case opts[:returning] do
+      nil ->
+        build_non_returning()
+
+      false ->
+        build_non_returning()
+
+      fields ->
+        fields =
+          case fields do
+            true -> Ash.Resource.Info.attributes(resource) |> Enum.map(& &1.name)
+            fields when is_list(fields) -> Enum.uniq(fields)
+          end
+
+        sources = Enum.map(fields, &AshPostgres.Merge.db_column(resource, &1))
+        quoted_cols = Enum.map(sources, &quote_name/1)
+        base_returning = Enum.map(quoted_cols, &"#{target_alias}.#{&1}")
+
+        # Ensure primary key columns are available on `"__fpo"` for `DISTINCT ON`, even if
+        # `action_select` omitted any of them.
+        {distinct_keys, extra_pk_returning} =
+          resource
+          |> Ash.Resource.Info.primary_key()
+          |> Enum.with_index()
+          |> Enum.map_reduce([], fn {pk, idx}, extra ->
+            qpk = quote_name(source_col(resource, pk))
+
+            if qpk in quoted_cols do
+              {"f.#{qpk}", extra}
+            else
+              alias_name = ~s|"__pk_#{idx}"|
+              {"f.#{alias_name}", extra ++ ["#{target_alias}.#{qpk} AS #{alias_name}"]}
+            end
+          end)
+
+        {extra_period_returning, sort_col} =
+          if period_col in quoted_cols do
+            {[], period_col}
+          else
+            {[~s|#{target_alias}.#{period_col} AS "__period"|], ~s|"__period"|}
+          end
+
+        fpo_returning =
+          Enum.join(
+            base_returning ++ extra_pk_returning ++ extra_period_returning ++ [~s|old AS "__old"|],
+            ", "
+          )
+
+        keys_sql = Enum.join(distinct_keys, ", ")
+        f_cols_sql = Enum.map_join(quoted_cols, ", ", &"f.#{&1}")
+        n_cols_sql = Enum.map_join(quoted_cols, ", ", &"n.#{&1}")
+
+        final_select =
+          ~s|(SELECT DISTINCT ON (#{keys_sql}) #{f_cols_sql}, 'ok' AS "__status" | <>
+            ~s|FROM "__fpo" f ORDER BY #{keys_sql}, f.#{sort_col}) | <>
+            ~s|UNION ALL SELECT #{n_cols_sql}, 'conflict' | <>
+            ~s|FROM (SELECT (NULL::#{qtable}).*) n, "__conflict" WHERE conflict|
+
+        {fpo_returning, final_select, %{sources: sources}}
+    end
+  end
+
+  defp build_non_returning do
+    final_select =
+      ~s|SELECT count(*), | <>
+        ~s|(SELECT CASE WHEN conflict THEN 'conflict' ELSE 'ok' END FROM "__conflict") | <>
+        ~s|AS "__status" FROM "__fpo"|
+
+    {~s|old AS "__old"|, final_select, nil}
+  end
+
+  defp load_update_many_rows(repo, resource, rows, %{sources: sources}, meta, report_action?) do
+    records =
+      AshPostgres.Merge.load_returned_rows(
+        repo,
+        resource,
+        rows,
+        %{sources: sources, action: nil},
+        meta
+      )
+
+    if report_action? do
+      Enum.map(records, &Ash.Resource.put_metadata(&1, :upsert_action, :update))
+    else
+      records
+    end
+  end
+
   @doc "Run a temporal UPDATE over `as_of`'s portion. Returns `{count, loaded_records | nil}`."
   def update_all(repo, query, resource, as_of, repo_opts \\ []) do
     run(repo, :update_all, query, resource, as_of, repo_opts)
@@ -652,8 +900,9 @@ defmodule AshPostgres.Temporal do
     |> Enum.map(&resource.__schema__(:field_source, &1))
   end
 
-  # A partly retried upsert must commit or roll back as a whole.
-  defp transaction(repo, repo_opts, fun) do
+  @doc false
+  # A partly retried or multi-group write must commit or roll back as a whole.
+  def transaction(repo, repo_opts, fun) do
     if repo.in_transaction?() do
       fun.()
     else

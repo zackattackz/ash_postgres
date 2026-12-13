@@ -295,4 +295,31 @@ defmodule AshPostgres.TemporalConcurrencyTest do
              [@mar1, nil, "a", 1]
            ] = timeline(101, "tier, seats")
   end
+
+  test "an update_many isn't lost when the versions it found are split under it" do
+    [sub101, sub102] =
+      Subscription
+      |> Ash.Query.filter(id in [101, 102])
+      |> Ash.Query.sort(:id)
+      |> Ash.Query.as_of(@jan15)
+      |> Ash.read!()
+
+    held = hold_open(fn -> add_seat_to_all(@feb1) end)
+
+    race(held, fn ->
+      Ash.update_many!(
+        [{sub101, %{tier: "b1"}}, {sub102, %{tier: "b2"}}],
+        Subscription,
+        :change_tier,
+        context: %{private: %{as_of: @jan15, temporal_recorded_at: @jan15}},
+        return_records?: true
+      )
+    end)
+
+    assert [[@jan1, @jan15, "orig", 1], [@jan15, @feb1, "b1", 1], [@feb1, nil, "orig", 2]] =
+             timeline(101, "tier, seats")
+
+    assert [[@jan1, @jan15, "orig", 1], [@jan15, @feb1, "b2", 1], [@feb1, nil, "orig", 2]] =
+             timeline(102, "tier, seats")
+  end
 end

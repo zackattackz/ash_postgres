@@ -156,7 +156,8 @@ defmodule AshPostgres.Merge do
      })}
   end
 
-  defp build_values_source(repo, resource, entries, extra_fields, extra_columns) do
+  @doc false
+  def build_values_source(repo, resource, entries, extra_fields, extra_columns, counter \\ 0) do
     entry_fields = entries |> Enum.flat_map(&Map.keys/1) |> Enum.uniq()
 
     # The source is referenced as `EXCLUDED` in the ON/SET/condition clauses. Beyond the entry
@@ -191,7 +192,7 @@ defmodule AshPostgres.Merge do
         Map.merge(attr_values, synthetic_values)
       end)
 
-    repo.to_sql(:all, from(v in values(rows, types)), counter: 0)
+    repo.to_sql(:all, from(v in values(rows, types)), counter: counter)
   end
 
   defp source_columns(resource, fields) do
@@ -357,7 +358,8 @@ defmodule AshPostgres.Merge do
 
   # Deterministically pull clauses out of rendered SQL (no alias rewriting).
   # `UPDATE "table" AS <alias> SET <set>` -> {alias, set}
-  defp extract_set_clause(update_sql) do
+  @doc false
+  def extract_set_clause(update_sql) do
     {before_set, after_set} = split_sql_keyword!(update_sql, "SET")
 
     set_clause =
@@ -370,9 +372,10 @@ defmodule AshPostgres.Merge do
   end
 
   # `SELECT ... FROM "table" AS <alias> WHERE <pred>` -> {alias, "(pred)"}; nil query -> all-nil
-  defp render_optional_where(_repo, nil, counter), do: {nil, [], counter, nil}
+  @doc false
+  def render_optional_where(_repo, nil, counter), do: {nil, [], counter, nil}
 
-  defp render_optional_where(repo, %Ecto.Query{} = query, counter) do
+  def render_optional_where(repo, %Ecto.Query{} = query, counter) do
     {sql, params} = repo.to_sql(:all, query, counter: counter)
     {before_where, after_where} = split_sql_keyword!(sql, "WHERE")
 
@@ -397,7 +400,8 @@ defmodule AshPostgres.Merge do
     |> List.last()
   end
 
-  defp pick_target_alias(candidates) do
+  @doc false
+  def pick_target_alias(candidates) do
     case Enum.uniq(Enum.reject(candidates, &is_nil/1)) do
       [] ->
         raise ArgumentError,
